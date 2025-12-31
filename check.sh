@@ -56,7 +56,7 @@ check_html() {
 
     # Check if worker is working directly
     WORKER_HTML=$(curl -s "$WORKER_URL")
-    if echo "$WORKER_HTML" | grep -q "Worker processed this page"; then
+    if echo "$WORKER_HTML" | grep -q "Worker v8.0"; then
         echo "✅ Worker is ACTIVE and processing HTML!"
     else
         echo "❌ Worker is NOT processing HTML - check deployment"
@@ -157,7 +157,7 @@ check_lighthouse
 echo ""
 echo "📋 Summary & Next Steps:"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-if echo "$WORKER_HTML" | grep -q "Worker processed this page"; then
+if echo "$WORKER_HTML" | grep -q "Worker v8.0"; then
     echo "✅ Worker deployed successfully and IS working!"
     echo "✅ HTML processing and optimizations are implemented"
     echo "❌ But optimizations not applied to live site"

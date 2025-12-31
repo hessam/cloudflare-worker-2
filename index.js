@@ -1,330 +1,324 @@
+/**
+ * Cloudflare Worker v8.0 - ROBUST MODE
+ * 
+ * 1. LOGGED-IN PROTECTION: Strictly bypasses ALL optimizations for logged-in users (fixes Admin Bar).
+ * 2. ASSET HANDLING: Enforces cache headers (fixes "Cache TTL: None").
+ * 3. HTML OPTIMIZATION: Applies delayed scripts/deferred CSS for guests.
+ * 4. PLUGIN COMPATIBILITY: Respects Super Page Cache headers.
+ */
+
+const CONFIG = {
+  // Cache Policy
+  cache: {
+    images: 31536000, // 1 Year
+    fonts: 31536000,  // 1 Year
+    cssJs: 2592000,   // 30 Days
+  },
+
+  // Bypass paths
+  bypassPaths: [
+    '/wp-admin', '/wp-login.php', '/wp-cron.php',
+    '/xmlrpc.php', '/wp-json', '/wp-includes'
+  ],
+
+  // Cookie names that indicate a logged-in user
+  bypassCookies: [
+    'wordpress_logged_in_',
+    'wp-settings-',
+    'wordpress_sec_',
+    'comment_author_'
+  ],
+
+  // DEFER CSS
+  deferCSS: [
+    'breakdance-woocommerce.css',
+    'gravity-forms-theme-framework',
+    'gravity-forms-theme-foundation',
+    'gravity-forms-orbital-theme',
+    'gravity-forms-theme-reset',
+    'jquery-ui.min.css',
+    'swiper-bundle.min.css',
+    'awesome-menu.css',
+    'amadeus-flight-search.css',
+    'accordion.css',
+    'tabs.css',
+    'popups.css',
+    'fancy-background.css',
+    'entrance.css',
+    'breakdance-swiper-preset-defaults',
+    'brands.css',
+    '/css/post-',
+  ],
+
+  // CRITICAL CSS (Never defer)
+  criticalCSS: [
+    'normalize.min.css',
+    'global-settings.css',
+    'presets.css',
+    'selectors.css',
+  ],
+
+  // DELAY SCRIPTS (Interaction only)
+  delayScripts: [
+    'gtag', 'google-analytics', 'googletagmanager', 'analytics.google.com', 'gtm.js',
+    'facebook', 'fbevents', 'connect.facebook',
+    'bitrix24', 'b24',
+    'iyzipay',
+    'hotjar', 'clarity.ms', 'tawk.to', 'crisp.chat', 'intercom',
+    'zendesk', 'drift', 'hubspot', 'mixpanel',
+    'doubleclick', 'googlesyndication', 'adsbygoogle',
+  ],
+
+  neverDelay: [
+    'jquery.min.js', 'jquery.js', 'wp-includes/js/jquery',
+  ],
+
+  preconnect: [
+    'https://fonts.googleapis.com',
+    'https://fonts.gstatic.com',
+    'https://www.googletagmanager.com',
+    'https://cdn.iyzipay.com',
+    'https://cdn.bitrix24.com.tr',
+  ]
+};
+
+// ===========================================
+// MAIN WORKER LOGIC
+// ===========================================
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    const cookieHeader = request.headers.get('Cookie') || '';
 
-    // ============================================
-    // ASSET CACHING (Images, CSS, JS, Fonts)
-    // ============================================
-    const assetExtensions = /\.(jpg|jpeg|png|gif|webp|svg|css|js|woff|woff2|ttf|eot|ico|mp4|pdf)$/i;
-    const isAsset = assetExtensions.test(url.pathname);
-
-    if (isAsset) {
-      const cache = caches.default;
-      let response = await cache.match(request);
-
-      if (!response) {
-        response = await fetch(request);
-        response = new Response(response.body, response);
-
-        const extension = url.pathname.split('.').pop().toLowerCase();
-        let maxAge;
-
-        switch (extension) {
-          case 'webp':
-          case 'jpg':
-          case 'jpeg':
-          case 'png':
-          case 'gif':
-          case 'svg':
-            maxAge = 31536000; // 1 year
-            break;
-          case 'woff':
-          case 'woff2':
-          case 'ttf':
-          case 'eot':
-            maxAge = 31536000; // 1 year
-            break;
-          case 'css':
-          case 'js':
-            maxAge = 2592000; // 30 days
-            break;
-          default:
-            maxAge = 86400; // 1 day
-        }
-
-        response.headers.set('Cache-Control', `public, max-age=${maxAge}, immutable`);
-        response.headers.set('CDN-Cache-Control', `public, max-age=${maxAge}`);
-
-        ctx.waitUntil(cache.put(request, response.clone()));
-      }
-
-      return response;
+    // 1. ASSET HANDLING (Images, CSS, JS)
+    // Enforce 1-year cache headers
+    if (/\.(jpg|jpeg|png|gif|webp|svg|css|js|woff|woff2|ttf|eot|ico|mp4|pdf)$/i.test(url.pathname)) {
+      request = new Request(request, { cf: { cacheEverything: true, cacheTtl: 31536000 } });
+      return handleAsset(request, ctx, url);
     }
 
-    // ============================================
-    // HTML OPTIMIZATION - ALWAYS PROCESS
-    // ============================================
-
-    // Create a cache key that ignores query strings for HTML
-    const cacheUrl = new URL(request.url);
-    cacheUrl.search = ''; // Remove query strings for cache key
-    const cacheKey = new Request(cacheUrl.toString(), request);
-    const cache = caches.default;
-
-    // Try to get from cache first
-    let cachedResponse = await cache.match(cacheKey);
-    if (cachedResponse) {
-      // Add header to show it's from cache
-      const headers = new Headers(cachedResponse.headers);
-      headers.set('X-Worker-Cache', 'HIT');
-      return new Response(cachedResponse.body, {
-        status: cachedResponse.status,
-        statusText: cachedResponse.statusText,
-        headers: headers
-      });
+    // 2. BYPASS LOGIC (Admin, Logged-in Users)
+    // If logged in, pass through COMPLETELY (no optimizations)
+    if (
+      request.method !== 'GET' ||
+      CONFIG.bypassPaths.some(p => url.pathname.startsWith(p)) ||
+      CONFIG.bypassCookies.some(c => cookieHeader.includes(c))
+    ) {
+      return fetch(request);
     }
 
-    // Fetch from origin
-    let response = await fetch(request);
-
-    // Only process HTML responses with 200 status
-    const contentType = response.headers.get('content-type') || '';
-    if (!contentType.includes('text/html') && !contentType.includes('html') || response.status !== 200) {
-      return response;
-    }
-
-    // ============================================
-    // EXCLUDE WORDPRESS ADMIN AND BACKEND PAGES
-    // ============================================
-    const requestUrl = new URL(request.url);
-    const adminPaths = [
-      '/wp-admin',
-      '/wp-login.php',
-      '/wp-cron.php',
-      '/xmlrpc.php',
-      '/wp-json',
-      '/wp-includes'
-    ];
-
-    // Check if this is an admin/backend path
-    const isAdminPath = adminPaths.some(path => requestUrl.pathname.startsWith(path));
-    if (isAdminPath) {
-      return response; // Return unchanged
-    }
-
-    // Also exclude HTML responses for plugin/theme directories that might contain admin pages
-    if (contentType.includes('text/html') &&
-        (requestUrl.pathname.includes('/wp-content/plugins/') ||
-         requestUrl.pathname.includes('/wp-content/themes/'))) {
-      return response; // Don't modify plugin/theme HTML
-    }
-
-    let html = await response.text();
-
-    // ============================================
-    // CRITICAL: ADD PRECONNECT HINTS AT TOP OF <head>
-    // ============================================
-    const preconnectHints = `
-  <!-- Critical Resource Hints -->
-  <link rel="preconnect" href="https://fonts.googleapis.com" crossorigin>
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="dns-prefetch" href="//www.googletagmanager.com">
-  <link rel="dns-prefetch" href="//www.google-analytics.com">
-  <link rel="dns-prefetch" href="//connect.facebook.net">
-  <link rel="dns-prefetch" href="//static.cloudflareinsights.com">`;
-
-    html = html.replace(/<head>/i, '<head>' + preconnectHints);
-
-    // ============================================
-    // FIX GOOGLE FONTS - CRITICAL!
-    // ============================================
-
-    // Replace ALL Google Fonts stylesheet links with optimized version
-    html = html.replace(
-      /<link([^>]*href=["']https:\/\/fonts\.googleapis\.com\/css[^"']*["'][^>]*)>/gi,
-      (match, attrs) => {
-        const hrefMatch = attrs.match(/href=["']([^"']+)["']/);
-        const href = hrefMatch ? hrefMatch[1] : '';
-
-        // Use preload + async loading pattern
-        return `<!-- Font Optimized by Worker -->
-<link rel="preload" as="style" href="${href}" onload="this.onload=null;this.rel='stylesheet'">
-<noscript><link rel="stylesheet" href="${href}"></noscript>`;
-      }
-    );
-
-    // Also handle any @import in style tags
-    html = html.replace(
-      /@import\s+url\(['"]?https:\/\/fonts\.googleapis\.com\/css[^'")]+['"]?\);?/gi,
-      '/* Font import removed by worker - using preload instead */'
-    );
-
-    // ============================================
-    // DEFER CSS FILES (Breakdance, WooCommerce, etc.)
-    // ============================================
-
-    // Defer post-specific CSS files
-    html = html.replace(
-      /<link([^>]*href=["'][^"']*\/css\/post-\d+\.css[^"']*["'][^>]*)>/gi,
-      (match, attrs) => {
-        const hrefMatch = attrs.match(/href=["']([^"']+)["']/);
-        const href = hrefMatch ? hrefMatch[1] : '';
-        return `<link rel="preload" as="style" href="${href}" onload="this.onload=null;this.rel='stylesheet'">
-<noscript><link rel="stylesheet" href="${href}"></noscript>`;
-      }
-    );
-
-    // Defer WooCommerce blocks CSS
-    html = html.replace(
-      /<link([^>]*href=["'][^"']*wc-blocks\.css[^"']*["'][^>]*)>/gi,
-      (match, attrs) => {
-        const hrefMatch = attrs.match(/href=["']([^"']+)["']/);
-        const href = hrefMatch ? hrefMatch[1] : '';
-        return `<link rel="preload" as="style" href="${href}" onload="this.onload=null;this.rel='stylesheet'">
-<noscript><link rel="stylesheet" href="${href}"></noscript>`;
-      }
-    );
-
-    // ============================================
-    // OPTIMIZE IMAGES - DYNAMIC LCP DETECTION
-    // ============================================
-
-    // Function to identify LCP (Largest Contentful Paint) candidates
-    function identifyLCPCandidates(html) {
-      const lcpCandidates = [];
-
-      // Method 1: First image in main content or hero section
-      const mainContentMatch = html.match(/<main[^>]*>[\s\S]*?<\/main>/i) ||
-                              html.match(/<div[^>]*class="[^"]*hero[^"]*"[^>]*>[\s\S]*?<\/div>/i) ||
-                              html.match(/<section[^>]*class="[^"]*hero[^"]*"[^>]*>[\s\S]*?<\/section>/i);
-
-      if (mainContentMatch) {
-        const firstImgInMain = mainContentMatch[0].match(/<img[^>]+src="([^"]+)"/i);
-        if (firstImgInMain) {
-          lcpCandidates.push(firstImgInMain[1]);
-        }
-      }
-
-      // Method 2: Images with specific classes or in specific positions
-      const knownLCPImages = [
-        'Reservation-768x960',
-        'Vize-768x959',
-        'background.webp',
-        'Schengen-Vizesi',
-        'cropped-Seyahat_Market'
-      ];
-
-      // Method 3: First few images in the page (top 3)
-      const allImages = [];
-      const imgRegex = /<img[^>]+src="([^"]+)"/gi;
-      let match;
-      let count = 0;
-      while ((match = imgRegex.exec(html)) !== null && count < 3) {
-        allImages.push(match[1]);
-        count++;
-      }
-
-      // Combine all candidates, prioritizing known LCP images
-      const allCandidates = [...new Set([...lcpCandidates, ...knownLCPImages, ...allImages.slice(0, 2)])];
-
-      return allCandidates.slice(0, 5); // Limit to 5 candidates
-    }
-
-    const lcpImageUrls = identifyLCPCandidates(html);
-
-    // Apply fetchpriority="high" to LCP candidates
-    lcpImageUrls.forEach(imageUrl => {
-      const urlRegex = new RegExp(`(<img[^>]*src="[^"]*${imageUrl}[^"]*"[^>]*>)`, 'gi');
-      html = html.replace(urlRegex, (match) => {
-        // Add fetchpriority if not present
-        if (!match.includes('fetchpriority')) {
-          // Remove loading="lazy" if present, then add fetchpriority
-          let result = match.replace(/\s*loading="lazy"/gi, '');
-          // Replace the closing > with attributes + >
-          return result.slice(0, -1) + ' fetchpriority="high" loading="eager">';
-        }
-        return match;
-      });
-    });
-
-    // Apply lazy loading to other images (not LCP candidates)
-    html = html.replace(/(<img[^>]*src="[^"]*"[^>]*)>/gi, (match) => {
-      // Skip if already has loading attribute or is an LCP candidate
-      if (match.includes('loading=') || match.includes('fetchpriority="high"')) {
-        return match;
-      }
-
-      // Add lazy loading to other images
-      return match.slice(0, -1) + ' loading="lazy">';
-    });
-
-    // ============================================
-    // DEFER JAVASCRIPT
-    // ============================================
-
-    // Defer jQuery Migrate
-    html = html.replace(
-      /<script([^>]*src=["'][^"']*jquery-migrate[^"']*["'][^>]*)><\/script>/gi,
-      '<script$1 defer></script>'
-    );
-
-    // Defer jQuery UI scripts
-    html = html.replace(
-      /<script([^>]*src=["'][^"']*jquery-ui\/[^"']*\.js[^"']*["'][^>]*)><\/script>/gi,
-      '<script$1 defer></script>'
-    );
-
-    // ============================================
-    // PRELOAD CRITICAL FONTS
-    // ============================================
-
-    // Add font preloads right after opening <head>
-    const fontPreloads = `
-  <link rel="preload" as="font" type="font/woff2" href="https://fonts.gstatic.com/s/roboto/v30/KFOmCnqEu92Fr1Mu4mxK.woff2" crossorigin>
-  <link rel="preload" as="font" type="font/woff2" href="https://fonts.gstatic.com/s/poppins/v20/pxiEyp8kv8JHgFVrJJfecg.woff2" crossorigin>`;
-
-    html = html.replace(
-      preconnectHints,
-      preconnectHints + fontPreloads
-    );
-
-    // ============================================
-    // CLEANUP
-    // ============================================
-
-    // Remove admin bar CSS
-    html = html.replace(
-      /<link[^>]*wp-admin\/css\/[^>]*admin-bar[^>]*>/gi,
-      '<!-- Admin bar removed by worker -->'
-    );
-
-    // ============================================
-    // BUILD RESPONSE WITH PROPER HEADERS
-    // ============================================
-
-    const headers = new Headers({
-      'Content-Type': 'text/html; charset=utf-8',
-      'Cache-Control': 'public, max-age=3600, s-maxage=7200',
-      'CDN-Cache-Control': 'public, max-age=7200',
-      'X-Optimized-By': 'Cloudflare-Worker-v2.1',
-      'X-Worker-Cache': 'MISS',
-      'X-Content-Type-Options': 'nosniff',
-      'Vary': 'Accept-Encoding'
-    });
-
-    // Copy important headers from origin
-    const headersToKeep = [
-      'content-security-policy',
-      'strict-transport-security',
-      'x-frame-options'
-    ];
-
-    headersToKeep.forEach(header => {
-      const value = response.headers.get(header);
-      if (value) {
-        headers.set(header, value);
-      }
-    });
-
-    const optimizedResponse = new Response(html, {
-      status: response.status,
-      statusText: response.statusText,
-      headers: headers
-    });
-
-    // Store in cache for 1 hour
-    ctx.waitUntil(cache.put(cacheKey, optimizedResponse.clone()));
-
-    return optimizedResponse;
+    // 3. HTML OPTIMIZATION (Guests Only)
+    return handleHtml(request, ctx);
   }
 };
+
+/**
+ * Handle Static Assets
+ * Forces strict cache headers
+ */
+async function handleAsset(request, ctx, url) {
+  const cache = caches.default;
+  let response = await cache.match(request);
+  if (response) return response;
+
+  response = await fetch(request);
+  if (!response.ok) return response;
+
+  const headers = new Headers(response.headers);
+  const ext = url.pathname.split('.').pop().toLowerCase();
+
+  let maxAge = CONFIG.cache.cssJs;
+  if (['webp', 'jpg', 'jpeg', 'png', 'gif', 'svg', 'woff', 'woff2', 'ttf', 'eot', 'ico'].includes(ext)) {
+    maxAge = CONFIG.cache.images;
+  }
+
+  // FORCE HEADERS
+  headers.set('Cache-Control', `public, max-age=${maxAge}, immutable`);
+  headers.set('CDN-Cache-Control', `public, max-age=${maxAge}`);
+  headers.set('Expires', new Date(Date.now() + maxAge * 1000).toUTCString());
+  headers.set('Vary', 'Accept-Encoding');
+
+  const cachedResponse = new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers
+  });
+
+  ctx.waitUntil(cache.put(request, cachedResponse.clone()));
+  return cachedResponse;
+}
+
+/**
+ * Handle HTML for Guests
+ * Applies PageSpeed optimizations
+ */
+async function handleHtml(request, ctx) {
+  const cache = caches.default;
+  const url = new URL(request.url);
+
+  // 1. Try Cache First
+  let cachedResponse = await cache.match(request);
+  if (cachedResponse) {
+    const newHeaders = new Headers(cachedResponse.headers);
+    newHeaders.set('X-Worker-Cache', 'Hit');
+    return new Response(cachedResponse.body, {
+      status: cachedResponse.status,
+      statusText: cachedResponse.statusText,
+      headers: newHeaders
+    });
+  }
+
+  // 2. Fetch from Origin
+  let response;
+  try {
+    response = await fetch(request);
+  } catch (e) {
+    return new Response('Origin Error', { status: 502 });
+  }
+
+  const contentType = response.headers.get('content-type') || '';
+  if (!contentType.includes('text/html') || response.status !== 200) {
+    return response;
+  }
+
+  // 3. Apply Optimizations
+  const transformed = new HTMLRewriter()
+    .on('head', new HeadHandler())
+    .on('body', new BodyHandler())
+    .on('link[rel="stylesheet"]', new StylesheetHandler())
+    .on('img', new ImageHandler())
+    .on('iframe', new IframeHandler())
+    .on('script[src]', new ScriptHandler())
+    .transform(response);
+
+  // 4. Prepare Response Headers
+  const newHeaders = new Headers(response.headers);
+  newHeaders.set('X-Optimized-By', 'Cloudflare-Worker-v8.0-Robust');
+  newHeaders.set('X-Worker-Cache', 'Miss');
+
+  // 5. Cache Handling (Respect Plugin Headers)
+  // Check for s-maxage or max-age to allow caching
+  const cacheControl = newHeaders.get('Cache-Control') || '';
+  const cdnCacheControl = newHeaders.get('CDN-Cache-Control') || '';
+
+  // Only cache if public and has TTL, or if plugin explicitly says so
+  // Super Page Cache plugin usually sets "s-maxage" or "CDN-Cache-Control"
+  const isCacheable = (cacheControl.includes('public') || cacheControl.includes('s-maxage') || cdnCacheControl.includes('max-age')) &&
+    !cacheControl.includes('no-store') &&
+    !cacheControl.includes('private');
+
+  if (isCacheable) {
+    // We create a cacheable response object.
+    const responseToCache = new Response(transformed.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: newHeaders
+    });
+
+    // Clone it: One for the cache, one for the browser
+    const responseForClient = responseToCache.clone();
+
+    ctx.waitUntil(cache.put(request, responseToCache));
+    return responseForClient;
+  }
+
+  // If not cacheable, just return transformed
+  return new Response(transformed.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: newHeaders
+  });
+}
+
+// ===========================================
+// HANDLERS
+// ===========================================
+
+const DELAYED_LOADER = `
+<script id="delayed-loader">
+(function(){
+  var loaded = false;
+  function loadDelayed() {
+    if (loaded) return;
+    loaded = true;
+    document.querySelectorAll('script[data-delayed-src]').forEach(function(el) {
+      if(el.getAttribute('type') === 'text/delayed-script') {
+        var s = document.createElement('script');
+        s.src = el.getAttribute('data-delayed-src');
+        s.async = true;
+        document.body.appendChild(s);
+        el.remove();
+      }
+    });
+  }
+  ['scroll','click','mousemove','touchstart'].forEach(e => 
+    window.addEventListener(e, loadDelayed, {once:true, passive:true})
+  );
+  setTimeout(loadDelayed, 3500);
+})();
+</script>`;
+
+class HeadHandler {
+  element(e) {
+    if (this.done) return; this.done = true;
+    const links = CONFIG.preconnect.map(d => `<link rel="preconnect" href="${d}" crossorigin>`).join('');
+    e.prepend(`<!-- Worker v8.0 -->${links}<link rel="dns-prefetch" href="//www.google-analytics.com">`, { html: true });
+  }
+}
+
+class BodyHandler {
+  element(e) {
+    if (this.done) return; this.done = true;
+    e.append(DELAYED_LOADER, { html: true });
+  }
+}
+
+class StylesheetHandler {
+  element(e) {
+    const href = e.getAttribute('href') || '';
+    if (href.includes('admin-bar') || href.includes('dashicons')) { e.remove(); return; } // Remove admin bar for guests
+
+    if (CONFIG.criticalCSS.some(c => href.includes(c))) return;
+
+    if (CONFIG.deferCSS.some(c => href.includes(c)) || href.includes('fonts.googleapis.com')) {
+      e.setAttribute('media', 'print');
+      e.setAttribute('onload', "this.media='all'");
+      e.after(`<noscript><link rel="stylesheet" href="${href}"></noscript>`, { html: true });
+    }
+  }
+}
+
+class ScriptHandler {
+  element(e) {
+    const src = e.getAttribute('src') || '';
+    if (!src || CONFIG.neverDelay.some(n => src.includes(n))) return;
+
+    if (CONFIG.delayScripts.some(d => src.includes(d))) {
+      e.setAttribute('data-delayed-src', src);
+      e.removeAttribute('src');
+      e.setAttribute('type', 'text/delayed-script');
+    } else if (src.includes('jquery-migrate')) {
+      e.setAttribute('defer', '');
+    }
+  }
+}
+
+class ImageHandler {
+  constructor() { this.count = 0; }
+  element(e) {
+    this.count++;
+    const src = e.getAttribute('src') || '';
+    if (!e.hasAttribute('width')) {
+      const m = src.match(/[-_](\d{2,4})x(\d{2,4})\./);
+      if (m) { e.setAttribute('width', m[1]); e.setAttribute('height', m[2]); }
+    }
+    if (!e.hasAttribute('loading')) {
+      if (this.count <= 2) { e.setAttribute('loading', 'eager'); e.setAttribute('fetchpriority', 'high'); }
+      else { e.setAttribute('loading', 'lazy'); }
+    }
+  }
+}
+
+class IframeHandler {
+  element(e) { if (!e.hasAttribute('loading')) e.setAttribute('loading', 'lazy'); }
+}
